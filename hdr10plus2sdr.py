@@ -8,10 +8,22 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
+import urllib.request
 from pathlib import Path
 
-from PyQt6.QtCore import QObject, QSignalBlocker, Qt, QThread, pyqtSignal, pyqtSlot
+from PyQt6.QtCore import (
+    QObject,
+    QSettings,
+    QSignalBlocker,
+    QStandardPaths,
+    Qt,
+    QThread,
+    QTimer,
+    pyqtSignal,
+    pyqtSlot,
+)
 from PyQt6.QtGui import QIcon, QPalette
 from PyQt6.QtWidgets import (
     QApplication,
@@ -35,6 +47,7 @@ from PyQt6.QtWidgets import (
 
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".mov", ".m4v", ".ts", ".m2ts", ".webm"}
 MAX_CONCURRENT_CONVERSIONS = 4
+FFMPEG_DOWNLOAD_URL = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-full.7z"
 
 GPU_ENCODER_SPECS = [
     ("h264_nvenc", "NVIDIA NVENC (h264_nvenc)"),
@@ -99,14 +112,17 @@ def _set_windows_app_id(app_id: str) -> None:
         pass
 
 
+def get_app_dir() -> Path:
+    """Return the directory containing the script or frozen executable."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
 def get_ffmpeg_executable(name: str) -> str:
     """Resolve ffmpeg/ffprobe path, using ffmpeg/bin/ on Windows."""
     if sys.platform == "win32":
-        app_dir = (
-            Path(sys.executable).resolve().parent
-            if getattr(sys, "frozen", False)
-            else Path(__file__).resolve().parent
-        )
+        app_dir = get_app_dir()
         exe_name = name if name.lower().endswith(".exe") else f"{name}.exe"
         for base in (app_dir, Path.cwd()):
             candidate = base / "ffmpeg" / "bin" / exe_name
@@ -114,6 +130,131 @@ def get_ffmpeg_executable(name: str) -> str:
                 return str(candidate)
         return str(app_dir / "ffmpeg" / "bin" / exe_name)
     return name
+
+
+def get_linux_ffmpeg_install_hint() -> str:
+    """Return a package-manager install command hint for FFmpeg on Linux."""
+    candidates = [
+        ("apt", "sudo apt update && sudo apt install ffmpeg"),
+        ("dnf", "sudo dnf install ffmpeg"),
+        ("pacman", "sudo pacman -S ffmpeg"),
+        ("zypper", "sudo zypper install ffmpeg"),
+    ]
+    for mgr, cmd in candidates:
+        if shutil.which(mgr):
+            return cmd
+    return "sudo apt install ffmpeg  # or dnf / pacman / zypper"
+
+
+def find_7z_executable() -> str | None:
+    """Locate a 7-Zip executable on PATH or standard Windows install paths."""
+    for name in ("7z", "7za"):
+        found = shutil.which(name)
+        if found:
+            return found
+    for candidate in (
+        r"C:\Program Files\7-Zip\7z.exe",
+        r"C:\Program Files (x86)\7-Zip\7z.exe",
+    ):
+        if os.path.isfile(candidate):
+            return candidate
+    return None
+
+
+def extract_ffmpeg_7z(archive_path: Path, target_bin_dir: Path) -> Path:
+    """Extract ffmpeg.exe (and sibling bin/ tools) from a .7z archive into target_bin_dir."""
+    creationflags = (
+        getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        if sys.platform == "win32"
+        else 0
+    )
+
+    with tempfile.TemporaryDirectory(prefix="hdr10p2sdr_extract_") as extract_tmp:
+        extract_dir = Path(extract_tmp)
+        extracted = False
+        errors: list[str] = []
+
+        # 1. Try py7zr if installed/bundled
+        try:
+            import py7zr  # type: ignore
+
+            with py7zr.SevenZipFile(archive_path, mode="r") as archive:
+                names = archive.getnames()
+                bin_targets = [
+                    name
+                    for name in names
+                    if "/bin/" in name.replace("\\", "/").lower()
+                ]
+                has_ffmpeg = any(
+                    name.replace("\\", "/").lower().endswith("/bin/ffmpeg.exe")
+                    for name in bin_targets
+                )
+                if bin_targets and has_ffmpeg:
+                    archive.extract(path=extract_dir, targets=bin_targets)
+                else:
+                    archive.extractall(path=extract_dir)
+            extracted = True
+        except ImportError:
+            pass
+        except Exception as exc:
+            errors.append(f"py7zr: {exc}")
+
+        # 2. Fallback to 7z / 7za CLI
+        if not extracted:
+            seven_zip = find_7z_executable()
+            if seven_zip:
+                res = subprocess.run(
+                    [seven_zip, "x", str(archive_path), f"-o{extract_dir}", "-y"],
+                    capture_output=True,
+                    text=True,
+                    creationflags=creationflags,
+                )
+                if res.returncode == 0:
+                    extracted = True
+                else:
+                    errors.append(f"7z: {res.stderr.strip() or res.stdout.strip()}")
+
+        # 3. Fallback to Windows bsdtar (supports .7z on Windows 11 23H2+)
+        if not extracted:
+            tar_exe = shutil.which("tar")
+            if tar_exe:
+                res = subprocess.run(
+                    [tar_exe, "-xf", str(archive_path), "-C", str(extract_dir)],
+                    capture_output=True,
+                    text=True,
+                    creationflags=creationflags,
+                )
+                if res.returncode == 0:
+                    extracted = True
+                else:
+                    errors.append(f"tar: {res.stderr.strip() or res.stdout.strip()}")
+
+        if not extracted:
+            detail = f" ({'; '.join(errors)})" if errors else ""
+            raise RuntimeError(
+                "No working .7z extractor found (install py7zr or 7-Zip)" + detail
+            )
+
+        candidates = list(extract_dir.rglob("ffmpeg.exe"))
+        if not candidates:
+            raise FileNotFoundError(
+                "ffmpeg.exe was not found inside the downloaded archive."
+            )
+
+        ffmpeg_src = next(
+            (p for p in candidates if p.parent.name.lower() == "bin"),
+            candidates[0],
+        )
+        src_bin_dir = ffmpeg_src.parent
+        target_bin_dir.mkdir(parents=True, exist_ok=True)
+        for item in src_bin_dir.iterdir():
+            if item.is_file():
+                shutil.copy2(item, target_bin_dir / item.name)
+
+    final_ffmpeg = target_bin_dir / "ffmpeg.exe"
+    if not final_ffmpeg.is_file():
+        raise FileNotFoundError(f"Failed to place ffmpeg.exe at {final_ffmpeg}")
+    return final_ffmpeg
 
 
 def detect_gpu_encoders() -> list[tuple[str, str]]:
@@ -353,6 +494,85 @@ def probe_video_hdr10plus(filepath: str) -> tuple[bool, float, str]:
         return False, duration, "HDR10 (PQ/BT.2020, no HDR10+ side data)"
 
     return False, duration, f"SDR/Other ({color_primaries or 'unknown'})"
+
+
+class FfmpegDownloadWorker(QObject):
+    """Downloads ffmpeg-release-full.7z and extracts bin/ into ffmpeg/bin/."""
+
+    status_update = pyqtSignal(str)
+    log_message = pyqtSignal(str)
+    download_finished = pyqtSignal(bool, str)  # success, ffmpeg_path_or_error
+    finished = pyqtSignal()
+
+    def __init__(self, target_bin_dir: Path, url: str = FFMPEG_DOWNLOAD_URL):
+        super().__init__()
+        self.target_bin_dir = target_bin_dir
+        self.url = url
+        self._cancel_event = threading.Event()
+
+    def cancel(self):
+        self._cancel_event.set()
+
+    @pyqtSlot()
+    def run(self):
+        try:
+            self.status_update.emit("Downloading FFmpeg...")
+            self.log_message.emit(f"[FFmpeg] Downloading {self.url} ...")
+
+            with tempfile.TemporaryDirectory(prefix="hdr10p2sdr_dl_") as dl_tmp:
+                archive_path = Path(dl_tmp) / "ffmpeg-release-full.7z"
+                req = urllib.request.Request(
+                    self.url,
+                    headers={"User-Agent": "hdr10plus2sdr-converter"},
+                )
+                with urllib.request.urlopen(req, timeout=60) as resp:
+                    total_header = resp.headers.get("Content-Length")
+                    total_size = int(total_header) if total_header and total_header.isdigit() else 0
+                    downloaded = 0
+                    last_pct = -1
+                    last_mb_reported = -1
+
+                    with open(archive_path, "wb") as fh:
+                        while True:
+                            if self._cancel_event.is_set():
+                                self.download_finished.emit(False, "Cancelled")
+                                return
+                            chunk = resp.read(256 * 1024)
+                            if not chunk:
+                                break
+                            fh.write(chunk)
+                            downloaded += len(chunk)
+                            dl_mb = downloaded / (1024 * 1024)
+                            if total_size > 0:
+                                pct = min(100, int(downloaded * 100 / total_size))
+                                if pct != last_pct:
+                                    last_pct = pct
+                                    total_mb = total_size / (1024 * 1024)
+                                    self.status_update.emit(
+                                        f"Downloading FFmpeg: {pct}% ({dl_mb:.1f}/{total_mb:.1f} MB)"
+                                    )
+                            else:
+                                mb_int = int(dl_mb)
+                                if mb_int != last_mb_reported:
+                                    last_mb_reported = mb_int
+                                    self.status_update.emit(
+                                        f"Downloading FFmpeg: {dl_mb:.1f} MB"
+                                    )
+
+                if self._cancel_event.is_set():
+                    self.download_finished.emit(False, "Cancelled")
+                    return
+
+                self.status_update.emit("Extracting FFmpeg archive...")
+                self.log_message.emit(
+                    f"[FFmpeg] Extracting to {self.target_bin_dir} ..."
+                )
+                ffmpeg_path = extract_ffmpeg_7z(archive_path, self.target_bin_dir)
+                self.download_finished.emit(True, str(ffmpeg_path))
+        except Exception as exc:
+            self.download_finished.emit(False, str(exc))
+        finally:
+            self.finished.emit()
 
 
 class GpuDetectWorker(QObject):
@@ -660,6 +880,8 @@ class MainWindow(QMainWindow):
         self.scan_worker: ScanWorker | None = None
         self.gpu_thread: QThread | None = None
         self.gpu_worker: GpuDetectWorker | None = None
+        self.ffmpeg_thread: QThread | None = None
+        self.ffmpeg_worker: FfmpegDownloadWorker | None = None
         self.convert_tasks: dict[int, tuple[QThread, ConvertWorker]] = {}
         self.pending_convert_items: list[dict] = []
         self._convert_tonemap: str = "hable"
@@ -672,8 +894,24 @@ class MainWindow(QMainWindow):
             "opencl_qsv_ok": False,
         }
 
+        self.settings = QSettings("hdr10p2sdr", "converter")
+        self._default_folder = QStandardPaths.writableLocation(
+            QStandardPaths.StandardLocation.MoviesLocation
+        )
         self._init_ui()
-        self.start_gpu_detection()
+        last_folder = self.settings.value(
+            "last_folder", self._default_folder, type=str
+        )
+        if last_folder and os.path.isdir(last_folder):
+            self.folder_edit.setText(last_folder)
+        if sys.platform == "win32" and not Path(get_ffmpeg_executable("ffmpeg")).is_file():
+            self.start_ffmpeg_download()
+        elif sys.platform.startswith("linux") and (
+            not shutil.which("ffmpeg") or not shutil.which("ffprobe")
+        ):
+            self._handle_linux_ffmpeg_missing()
+        else:
+            self.start_gpu_detection()
 
     def _init_ui(self):
         central = QWidget()
@@ -755,6 +993,86 @@ class MainWindow(QMainWindow):
         self.gpu_status_label = QLabel("GPU: Detecting...")
         self.statusBar().addWidget(self.status_label)
         self.statusBar().addPermanentWidget(self.gpu_status_label)
+
+    def _handle_linux_ffmpeg_missing(self):
+        missing = [
+            tool for tool in ("ffmpeg", "ffprobe") if not shutil.which(tool)
+        ]
+        missing_str = ", ".join(missing)
+        hint = get_linux_ffmpeg_install_hint()
+        self.status_label.setText(f"Missing: {missing_str}")
+        self.gpu_status_label.setText("GPU: FFmpeg missing")
+        self.log_box.append(
+            f"[FFmpeg] Not found ({missing_str}). Please install it: {hint}"
+        )
+        QTimer.singleShot(
+            0,
+            lambda: QMessageBox.warning(
+                self,
+                "FFmpeg Not Installed",
+                (
+                    f"Required tool(s) not found: {missing_str}\n\n"
+                    f"Please install FFmpeg and try again:\n{hint}"
+                ),
+            ),
+        )
+
+    def start_ffmpeg_download(self):
+        if self.ffmpeg_thread is not None and self.ffmpeg_thread.isRunning():
+            return
+
+        target_bin_dir = get_app_dir() / "ffmpeg" / "bin"
+        self.btn_browse.setEnabled(False)
+        self.btn_detect_gpu.setEnabled(False)
+        self.btn_cancel.setEnabled(True)
+        self.gpu_status_label.setText("GPU: Waiting for FFmpeg...")
+
+        self.ffmpeg_thread = QThread(self)
+        self.ffmpeg_worker = FfmpegDownloadWorker(target_bin_dir)
+        self.ffmpeg_worker.moveToThread(self.ffmpeg_thread)
+
+        self.ffmpeg_thread.started.connect(self.ffmpeg_worker.run)
+        self.ffmpeg_worker.status_update.connect(self.status_label.setText)
+        self.ffmpeg_worker.log_message.connect(self.log_box.append)
+        self.ffmpeg_worker.download_finished.connect(
+            self.on_ffmpeg_download_finished
+        )
+        self.ffmpeg_worker.finished.connect(self.ffmpeg_thread.quit)
+        self.ffmpeg_worker.finished.connect(self.ffmpeg_worker.deleteLater)
+        self.ffmpeg_thread.finished.connect(self.ffmpeg_thread.deleteLater)
+        self.ffmpeg_thread.finished.connect(self._clear_ffmpeg_refs)
+        self.ffmpeg_thread.start()
+
+    def _clear_ffmpeg_refs(self):
+        self.ffmpeg_thread = None
+        self.ffmpeg_worker = None
+
+    def on_ffmpeg_download_finished(self, success: bool, message: str):
+        self.btn_browse.setEnabled(True)
+        self.btn_detect_gpu.setEnabled(True)
+        self.btn_cancel.setEnabled(False)
+
+        if success:
+            self.status_label.setText("FFmpeg ready.")
+            self.log_box.append(f"[FFmpeg] Ready: {message}")
+            self.start_gpu_detection()
+        elif message == "Cancelled":
+            self.status_label.setText("FFmpeg download cancelled.")
+            self.gpu_status_label.setText("GPU: FFmpeg missing")
+            self.log_box.append("[FFmpeg] Download cancelled.")
+        else:
+            self.status_label.setText("FFmpeg setup failed.")
+            self.gpu_status_label.setText("GPU: FFmpeg missing")
+            self.log_box.append(f"[FFmpeg] Error: {message}")
+            QMessageBox.warning(
+                self,
+                "FFmpeg Download Failed",
+                (
+                    f"Failed to download/extract FFmpeg:\n{message}\n\n"
+                    f"Please extract {FFMPEG_DOWNLOAD_URL} manually to:\n"
+                    f"{get_app_dir() / 'ffmpeg' / 'bin' / 'ffmpeg.exe'}"
+                ),
+            )
 
     def start_gpu_detection(self):
         if self.gpu_thread is not None and self.gpu_thread.isRunning():
@@ -844,11 +1162,25 @@ class MainWindow(QMainWindow):
         self._refresh_tonemap_options()
 
     def select_folder(self):
-        folder = QFileDialog.getExistingDirectory(self, "Select Video Folder")
+        current_folder = self.folder_edit.text().strip()
+        saved_folder = self.settings.value(
+            "last_folder", self._default_folder, type=str
+        )
+        start_dir = ""
+        for candidate in (current_folder, saved_folder, self._default_folder):
+            if candidate and os.path.isdir(candidate):
+                start_dir = candidate
+                break
+
+        folder = QFileDialog.getExistingDirectory(
+            self, "Select Video Folder", start_dir
+        )
         if not folder:
             return
 
         self.folder_edit.setText(folder)
+        self.settings.setValue("last_folder", folder)
+        self.settings.sync()
         self.table.setRowCount(0)
         self.video_items.clear()
         self.log_box.clear()
@@ -1062,6 +1394,13 @@ class MainWindow(QMainWindow):
 
     def cancel_tasks(self):
         if (
+            self.ffmpeg_worker is not None
+            and self.ffmpeg_thread is not None
+            and self.ffmpeg_thread.isRunning()
+        ):
+            self.ffmpeg_worker.cancel()
+
+        if (
             self.scan_worker is not None
             and self.scan_thread is not None
             and self.scan_thread.isRunning()
@@ -1081,6 +1420,9 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         self.cancel_tasks()
+        if self.ffmpeg_thread is not None and self.ffmpeg_thread.isRunning():
+            self.ffmpeg_thread.quit()
+            self.ffmpeg_thread.wait(3000)
         if self.gpu_thread is not None and self.gpu_thread.isRunning():
             self.gpu_thread.quit()
             self.gpu_thread.wait(3000)
