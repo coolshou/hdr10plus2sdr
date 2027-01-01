@@ -10,6 +10,8 @@ pip install --upgrade pip
 pip install pyinstaller
 pip install PyQt6
 python3 -m PyInstaller --clean --onefile --windowed hdr10plus2sdr.py
+# windows
+python -m PyInstaller --clean --onefile --windowed --icon=image\hdr10plus2sdr.ico hdr10plus2sdr.py
 ```
 output will be in ./dist/
 
