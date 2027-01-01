@@ -24,6 +24,8 @@ from PyQt6.QtCore import (
     QTimer,
     pyqtSignal,
     pyqtSlot,
+    QStandardPaths,
+    QCoreApplication,
 )
 from PyQt6.QtGui import QIcon, QPalette
 from PyQt6.QtWidgets import (
@@ -119,11 +121,31 @@ def get_app_dir() -> Path:
         return Path(sys.executable).resolve().parent
     return Path(__file__).resolve().parent
 
+def get_appdata_dir(roaming: bool = False) -> Path:
+    """Return a writable per-user AppData folder for the app."""
+    location = (
+        QStandardPaths.StandardLocation.AppDataLocation
+        if roaming
+        else QStandardPaths.StandardLocation.AppLocalDataLocation
+    )
+    raw = QStandardPaths.writableLocation(location)
+    if raw:
+        path = Path(raw)
+    else:
+        # Fallback if QStandardPaths isn't initialized or returns empty
+        base = os.environ.get("APPDATA" if roaming else "LOCALAPPDATA")
+        root = Path(base) if base else Path.home() / "AppData" / ("Roaming" if roaming else "Local")
+        # org = QCoreApplication.organizationName() or "MyOrg"
+        app = QCoreApplication.applicationName() or "hdr10plus2sdr"
+        path = root / app
+
+    path.mkdir(parents=True, exist_ok=True)
+    return path
 
 def get_ffmpeg_executable(name: str) -> str:
     """Resolve ffmpeg/ffprobe path, using ffmpeg/bin/ on Windows."""
     if sys.platform == "win32":
-        app_dir = get_app_dir()
+        app_dir = get_appdata_dir()
         exe_name = name if name.lower().endswith(".exe") else f"{name}.exe"
         for base in (app_dir, Path.cwd()):
             candidate = base / "ffmpeg" / "bin" / exe_name
@@ -1026,8 +1048,11 @@ class MainWindow(QMainWindow):
     def start_ffmpeg_download(self):
         if self.ffmpeg_thread is not None and self.ffmpeg_thread.isRunning():
             return
-
-        target_bin_dir = get_app_dir() / "ffmpeg" / "bin"
+        if sys.platform == "win32":
+            app_dir = get_appdata_dir()
+        else:
+            app_dir = get_app_dir()
+        target_bin_dir = app_dir / "ffmpeg" / "bin"
         self.btn_browse.setEnabled(False)
         self.btn_detect_gpu.setEnabled(False)
         self.btn_cancel.setEnabled(True)
