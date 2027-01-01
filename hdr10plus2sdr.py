@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+creationflags = (getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0 )
 import tempfile
 import threading
 import urllib.request
@@ -267,6 +268,7 @@ def detect_gpu_encoders() -> list[tuple[str, str]]:
             text=True,
             check=True,
             timeout=5,
+            creationflags=creationflags,
         )
         supported_output = enc_res.stdout
     except Exception:
@@ -328,6 +330,7 @@ def detect_gpu_encoders() -> list[tuple[str, str]]:
                 capture_output=True,
                 text=True,
                 timeout=5,
+                creationflags=creationflags,
             )
             if probe_res.returncode == 0:
                 available.append((enc_id, label))
@@ -354,6 +357,7 @@ def parse_tonemap_filter_algorithms(filter_name: str) -> list[str]:
             capture_output=True,
             text=True,
             timeout=5,
+            creationflags=creationflags,
         )
         if res.returncode != 0:
             return []
@@ -421,6 +425,7 @@ def detect_tonemap_support(has_qsv: bool = False) -> dict:
                 capture_output=True,
                 text=True,
                 timeout=5,
+                creationflags=creationflags,
             )
             opencl_qsv_ok = res.returncode == 0
         except Exception:
@@ -454,7 +459,7 @@ def probe_video_hdr10plus(filepath: str) -> tuple[bool, float, str]:
     # print("cmd: %s" % ' '.join(cmd))
     try:
         result = subprocess.run(
-            cmd, capture_output=True, text=True, check=True, timeout=15
+            cmd, capture_output=True, text=True, check=True, timeout=15, creationflags=creationflags,
         )
         data = json.loads(result.stdout)
     except Exception as exc:
@@ -813,6 +818,7 @@ class ConvertWorker(QObject):
                 stderr=subprocess.PIPE,
                 text=True,
                 universal_newlines=True,
+                creationflags=creationflags,
             )
             with self._proc_lock:
                 self._current_proc = proc
