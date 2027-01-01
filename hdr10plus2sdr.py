@@ -90,9 +90,9 @@ def get_resource_path(relative_path: str) -> Path:
 def get_app_icon() -> QIcon:
     """Load the application icon, preferring the Windows .ico on win32."""
     icon_paths = (
-        ("image/hdr10p2sdr.ico", "image/hdr10p2sdr.png")
+        ("image/hdr10plus2sdr.ico", "image/hdr10plus2sdr.png")
         if sys.platform == "win32"
-        else ("image/hdr10p2sdr.png", "image/hdr10p2sdr.ico")
+        else ("image/hdr10plus2sdr.png", "image/hdr10plus2sdr.ico")
     )
     for rel_path in icon_paths:
         path = get_resource_path(rel_path)
